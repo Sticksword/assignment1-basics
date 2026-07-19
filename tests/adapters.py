@@ -1,19 +1,26 @@
 from __future__ import annotations
 
-import os
-from collections.abc import Iterable
-from typing import IO, Any, BinaryIO
-from concurrent.futures import ProcessPoolExecutor
-from pathlib import Path
-import regex as re
-from collections import defaultdict
-from collections import Counter
 import heapq
+import os
+from collections import Counter, defaultdict
+from collections.abc import Iterable
+from concurrent.futures import ProcessPoolExecutor
+from typing import IO, Any, BinaryIO
+import regex as re
+
+from src.attention import MultiHeadSelfAttention, ScaledDotProductAttention
+from src.layers import Embedding, Linear, RMSNorm, RoPE, SiLU, Softmax, SwiGLUFeedForward
+from src.tokenizer import BPETokenizer
+from src.transformer import TransformerBlock
 
 import numpy.typing as npt
 import torch
 from jaxtyping import Bool, Float, Int
 from torch import Tensor
+
+TokenPair = tuple[int, int]
+HeapEntry = tuple[int, TokenPair]
+Occurrence = tuple[int, int]
 
 
 def run_linear(
@@ -34,8 +41,16 @@ def run_linear(
     Returns:
         Float[Tensor, "... d_out"]: The transformed output of your linear module.
     """
+    linear = Linear(
+        d_in=d_in,
+        d_out=d_out,
+        device=weights.device,
+        dtype=weights.dtype,
+    )
+    with torch.no_grad():
+        linear.weight.copy_(weights)
 
-    raise NotImplementedError
+    return linear(in_features)
 
 
 def run_embedding(
@@ -56,8 +71,16 @@ def run_embedding(
     Returns:
         Float[Tensor, "... d_model"]: Batch of embeddings returned by your Embedding layer.
     """
+    embedding = Embedding(
+        vocab_size=vocab_size,
+        d_model=d_model,
+        device=weights.device,
+        dtype=weights.dtype,
+    )
+    with torch.no_grad():
+        embedding.weight.copy_(weights)
 
-    raise NotImplementedError
+    return embedding(token_ids)
 
 
 def run_swiglu(
@@ -89,7 +112,18 @@ def run_swiglu(
     # swiglu.w1.weight.data = w1_weight
     # swiglu.w2.weight.data = w2_weight
     # swiglu.w3.weight.data = w3_weight
-    raise NotImplementedError
+    swiglu = SwiGLUFeedForward(
+        d_model=d_model,
+        d_ff=d_ff,
+        device=w1_weight.device,
+        dtype=w1_weight.dtype,
+    )
+    with torch.no_grad():
+        swiglu.w1.weight.copy_(w1_weight)
+        swiglu.w2.weight.copy_(w2_weight)
+        swiglu.w3.weight.copy_(w3_weight)
+
+    return swiglu(in_features)
 
 
 def run_scaled_dot_product_attention(
@@ -102,6 +136,10 @@ def run_scaled_dot_product_attention(
     Given key (K), query (Q), and value (V) tensors, return
     the output of your scaled dot product attention implementation.
 
+    Note: you see that Q has seq_len queries and K and V have seq_len keys.
+        This is because we want a generic attention function.
+        This can also support cross attention where the query sequence and key sequence are different (and have different lengths).
+
     Args:
         Q (Float[Tensor, " ... queries d_k"]): Query tensor
         K (Float[Tensor, " ... keys d_k"]): Key tensor
@@ -110,7 +148,9 @@ def run_scaled_dot_product_attention(
     Returns:
         Float[Tensor, " ... queries d_v"]: Output of SDPA
     """
-    raise NotImplementedError
+    # only operates on last two dim of Q and K
+    # can support multihead
+    return ScaledDotProductAttention()(Q, K, V, mask)
 
 
 def run_multihead_self_attention(
@@ -144,7 +184,19 @@ def run_multihead_self_attention(
         Float[Tensor, " ... sequence_length d_model"]: Tensor with the output of running your optimized, batched multi-headed attention
         implementation with the given QKV projection weights and input features.
     """
-    raise NotImplementedError
+    attention = MultiHeadSelfAttention(
+        d_model=d_model,
+        num_heads=num_heads,
+        device=q_proj_weight.device,
+        dtype=q_proj_weight.dtype,
+    )
+    with torch.no_grad():
+        attention.q_proj.weight.copy_(q_proj_weight)
+        attention.k_proj.weight.copy_(k_proj_weight)
+        attention.v_proj.weight.copy_(v_proj_weight)
+        attention.o_proj.weight.copy_(o_proj_weight)
+
+    return attention(in_features)
 
 
 def run_multihead_self_attention_with_rope(
@@ -184,7 +236,22 @@ def run_multihead_self_attention_with_rope(
         Float[Tensor, " ... sequence_length d_model"]: Tensor with the output of running your optimized, batched multi-headed attention
         implementation with the given QKV projection weights and input features.
     """
-    raise NotImplementedError
+    attention = MultiHeadSelfAttention(
+        d_model=d_model,
+        num_heads=num_heads,
+        use_rope=True,
+        theta=theta,
+        max_seq_length=max_seq_len,
+        device=q_proj_weight.device,
+        dtype=q_proj_weight.dtype,
+    )
+    with torch.no_grad():
+        attention.q_proj.weight.copy_(q_proj_weight)
+        attention.k_proj.weight.copy_(k_proj_weight)
+        attention.v_proj.weight.copy_(v_proj_weight)
+        attention.o_proj.weight.copy_(o_proj_weight)
+
+    return attention(in_features, token_positions)
 
 
 def run_rope(
@@ -206,7 +273,13 @@ def run_rope(
     Returns:
         Float[Tensor, " ... sequence_length d_k"]: Tensor with RoPEd input.
     """
-    raise NotImplementedError
+    rope = RoPE(
+        theta=theta,
+        d_k=d_k,
+        max_seq_len=max_seq_len,
+    )
+
+    return rope(in_query_or_key, token_positions)
 
 
 def run_transformer_block(
@@ -279,7 +352,27 @@ def run_transformer_block(
         Float[Tensor, "batch sequence_length d_model"] Tensor with the output of
         running the Transformer block on the input features while using RoPE.
     """
-    raise NotImplementedError
+    block = TransformerBlock(
+        d_model=d_model,
+        num_heads=num_heads,
+        d_ff=d_ff,
+        max_seq_len=max_seq_len,
+        theta=theta,
+        device=weights["ln1.weight"].device,
+        dtype=weights["ln1.weight"].dtype,
+    )
+    with torch.no_grad():
+        block.ln1.weight.copy_(weights["ln1.weight"])
+        block.attn.q_proj.weight.copy_(weights["attn.q_proj.weight"])
+        block.attn.k_proj.weight.copy_(weights["attn.k_proj.weight"])
+        block.attn.v_proj.weight.copy_(weights["attn.v_proj.weight"])
+        block.attn.o_proj.weight.copy_(weights["attn.output_proj.weight"])
+        block.ln2.weight.copy_(weights["ln2.weight"])
+        block.ffn.w1.weight.copy_(weights["ffn.w1.weight"])
+        block.ffn.w2.weight.copy_(weights["ffn.w2.weight"])
+        block.ffn.w3.weight.copy_(weights["ffn.w3.weight"])
+
+    return block(in_features)
 
 
 def run_transformer_lm(
@@ -361,7 +454,59 @@ def run_transformer_lm(
         Float[Tensor, "batch_size sequence_length vocab_size"]: Tensor with the predicted unnormalized
         next-word distribution for each token.
     """
-    raise NotImplementedError
+    embedding = Embedding(
+        vocab_size=vocab_size,
+        d_model=d_model,
+        device=weights["token_embeddings.weight"].device,
+        dtype=weights["token_embeddings.weight"].dtype,
+    )
+    with torch.no_grad():
+        embedding.weight.copy_(weights["token_embeddings.weight"])
+
+    out = embedding(in_indices)
+    transformer_blocks = []
+    for layer in range(num_layers):
+        block = TransformerBlock(
+            d_model=d_model,
+            num_heads=num_heads,
+            d_ff=d_ff,
+            max_seq_len=context_length,
+            theta=rope_theta,
+            device=weights[f"layers.{layer}.ln1.weight"].device,
+            dtype=weights[f"layers.{layer}.ln1.weight"].dtype,
+        )
+        with torch.no_grad():
+            block.ln1.weight.copy_(weights[f"layers.{layer}.ln1.weight"])
+            block.attn.q_proj.weight.copy_(weights[f"layers.{layer}.attn.q_proj.weight"])
+            block.attn.k_proj.weight.copy_(weights[f"layers.{layer}.attn.k_proj.weight"])
+            block.attn.v_proj.weight.copy_(weights[f"layers.{layer}.attn.v_proj.weight"])
+            block.attn.o_proj.weight.copy_(weights[f"layers.{layer}.attn.output_proj.weight"])
+            block.ln2.weight.copy_(weights[f"layers.{layer}.ln2.weight"])
+            block.ffn.w1.weight.copy_(weights[f"layers.{layer}.ffn.w1.weight"])
+            block.ffn.w2.weight.copy_(weights[f"layers.{layer}.ffn.w2.weight"])
+            block.ffn.w3.weight.copy_(weights[f"layers.{layer}.ffn.w3.weight"])
+        transformer_blocks.append(block)
+
+    for block in transformer_blocks:
+        out = block(out)
+
+    final_rmsnorm = RMSNorm(
+        d_model=d_model,
+    )
+    with torch.no_grad():
+        final_rmsnorm.weight.copy_(weights["ln_final.weight"])
+
+    final_linear_projection = Linear(
+        d_in=d_model,
+        d_out=vocab_size,
+        device=weights["lm_head.weight"].device,
+        dtype=weights["lm_head.weight"].dtype,
+    )
+    with torch.no_grad():
+        final_linear_projection.weight.copy_(weights["lm_head.weight"])
+
+
+    return final_linear_projection(final_rmsnorm(out))
 
 
 def run_rmsnorm(
@@ -384,7 +529,16 @@ def run_rmsnorm(
         Float[Tensor,"... d_model"]: Tensor of with the same shape as `in_features` with the output of running
         RMSNorm of the `in_features`.
     """
-    raise NotImplementedError
+    rmsnorm = RMSNorm(
+        d_model=d_model,
+        eps=eps,
+        device=weights.device,
+        dtype=weights.dtype,
+    )
+    with torch.no_grad():
+        rmsnorm.weight.copy_(weights)
+
+    return rmsnorm(in_features)
 
 
 def run_silu(in_features: Float[Tensor, " ..."]) -> Float[Tensor, " ..."]:
@@ -398,7 +552,9 @@ def run_silu(in_features: Float[Tensor, " ..."]) -> Float[Tensor, " ..."]:
         Float[Tensor,"..."]: of with the same shape as `in_features` with the output of applying
         SiLU to each element.
     """
-    raise NotImplementedError
+    # SiLU or sigmoid linear unit?? anyway is also known as swish
+    # swish(x) = x * sigmoid(x)
+    return SiLU()(in_features)
 
 
 def run_get_batch(
@@ -437,7 +593,7 @@ def run_softmax(in_features: Float[Tensor, " ..."], dim: int) -> Float[Tensor, "
         Float[Tensor, "..."]: Tensor of with the same shape as `in_features` with the output of
         softmax normalizing the specified `dim`.
     """
-    raise NotImplementedError
+    return Softmax(dim=dim)(in_features)
 
 
 def run_cross_entropy(
@@ -455,7 +611,18 @@ def run_cross_entropy(
     Returns:
         Float[Tensor, ""]: The average cross-entropy loss across examples.
     """
-    raise NotImplementedError
+    # log of softmax(z) derives into the following
+    log_probs = inputs - torch.logsumexp(inputs, dim=-1, keepdim=True)
+
+    # fancy advanced indexing
+    batch_indices = torch.arange(inputs.shape[0], device=inputs.device)
+    # batch_indices continues up from 0 to batch_size - 1
+    # targets specifies the target index
+    # use both to get the log_probs that we care about per batch
+    target_log_probs = log_probs[batch_indices, targets]
+
+    # and for cross entropy, we want negative log softmax AKA neg log proba
+    return -target_log_probs.mean()
 
 
 def run_gradient_clipping(parameters: Iterable[torch.nn.Parameter], max_l2_norm: float) -> None:
@@ -467,7 +634,27 @@ def run_gradient_clipping(parameters: Iterable[torch.nn.Parameter], max_l2_norm:
 
     The gradients of the parameters (parameter.grad) should be modified in-place.
     """
-    raise NotImplementedError
+    # l2norm of a vector means you take the sqrt of the sum of all the values
+    # gradient clipping means if the l2norm of the weights/gradients pass some threshold c (or max_l2_norm)
+    #   then we have to rescale all of the weights/gradients
+    # of note, dividing by the norm turns a vector into a unit vector so this clipping is acting as a rescaling
+    params = [p for p in parameters if p.grad is not None]
+
+    if not params:
+        return
+
+    total_norm = torch.sqrt(
+        sum(torch.sum(p.grad.square()) for p in params)
+    )
+
+    scale = torch.clamp(
+        max_l2_norm / (total_norm + 1e-6),
+        max=1.0,
+    )
+
+    with torch.no_grad():
+        for p in params:
+            p.grad.mul_(scale)
 
 
 def get_adamw_cls() -> Any:
@@ -565,7 +752,7 @@ def get_tokenizer(
     Returns:
         A BPE tokenizer that uses the provided vocab, merges, and special tokens.
     """
-    raise NotImplementedError
+    return BPETokenizer(vocab, merges, special_tokens)
 
 
 def find_chunk_boundaries(
@@ -666,17 +853,14 @@ def run_train_bpe(
     """
     ### part 1: parallel pretokenization
     num_processes = os.cpu_count()
-    print(f"{special_tokens=}")
     with open(input_path, "rb") as f:
         boundaries = find_chunk_boundaries(f, num_processes, b"<|endoftext|>")
+    print(f"{boundaries=}")
 
     # send each start/end pair to a set of processes.
-    jobs = [
-        (input_path, start, end)
-        for start, end in zip(boundaries[:-1], boundaries[1:])
-    ]
+    jobs = [(input_path, start, end) for start, end in zip(boundaries[:-1], boundaries[1:])]
 
-    total_counts = Counter() # byte sequence : count
+    total_counts = Counter()  # byte sequence : count
 
     with ProcessPoolExecutor(max_workers=num_processes) as executor:
         for partial_counts in executor.map(process_chunk, jobs):
@@ -692,11 +876,11 @@ def run_train_bpe(
     # prev[sid][i]          # previous live node index
     # next[sid][i]          # next live node index
 
-    # bytes tuple: count
-    pair_counts: dict[(int, int), int] = defaultdict(int)
+    # token-id pair: count
+    pair_counts: dict[TokenPair, int] = defaultdict(int)
 
-    # bytes tuple: list of seq_id, idx
-    pair_occurrences: dict[(int, int), list[(int, int)]] = defaultdict(list)
+    # token-id pair: list of seq_id, idx
+    pair_occurrences: dict[TokenPair, list[Occurrence]] = defaultdict(list)
 
     # byte seq ID: count
     seq_counts = dict()
@@ -732,52 +916,63 @@ def run_train_bpe(
 
     # initial vocab
     vocab = {i: bytes([i]) for i in range(256)}
-    # example: run 10 merges
+
+    def byte_pair_key(token_pair: TokenPair) -> tuple[bytes, bytes]:
+        """Return the byte-string view used only for lexicographic tie-breaking."""
+        left_id, right_id = token_pair
+        return (vocab[left_id], vocab[right_id])
+
+    def is_current_heap_entry(heap_entry: HeapEntry) -> bool:
+        """Heap entries can be stale because pair counts are updated lazily."""
+        entry_neg_count, entry_pair = heap_entry
+        return -entry_neg_count == pair_counts[entry_pair] and -entry_neg_count > 0
+
     merge_rules = []
     curr_token_id = 256
     merge_count = 0
     while merge_count < num_merges and max_heap:
-        neg_count, pair = heapq.heappop(max_heap)
-        if -neg_count != pair_counts[pair] or -neg_count < 0:
+        neg_count, selected_pair = heapq.heappop(max_heap)
+        selected_entry = (neg_count, selected_pair)
+        if not is_current_heap_entry(selected_entry):
             continue
 
-        ties = []
+        # The heap is ordered by count. For equal counts, BPE uses the
+        # lexicographically greatest byte-pair, not the greatest token-id pair.
+        tied_entries = [selected_entry]
         while max_heap:
             alt_neg_count, alt_pair = max_heap[0]
             if -alt_neg_count < -neg_count:
                 break
-            else:
-                if -alt_neg_count != pair_counts[alt_pair] or -alt_neg_count < 0:
-                    heapq.heappop(max_heap) # discard
-                else: # save
-                    ties.append(heapq.heappop(max_heap))
-        ties.append((neg_count, pair))
-        
-        # start with the first, save as (byte tuple, original token-id pair)
-        curr_tiebreaker = ((vocab[pair[0]], vocab[pair[1]]), pair)
-        candidates = [((vocab[alt_pair[0]], vocab[alt_pair[1]]), alt_pair) for _, alt_pair in ties]
-        for i in range(len(candidates)):
-            if candidates[i][0] > curr_tiebreaker[0]: # dethroned
-                curr_tiebreaker = candidates[i]
+
+            alt_entry = heapq.heappop(max_heap)
+            if is_current_heap_entry(alt_entry):
+                tied_entries.append(alt_entry)  # save
+            # otherwise discard the stale heap entry
+
+        # Compare by byte strings, but keep the original token-id pair for
+        # pair_counts, pair_occurrences, merge_rules, and the linked-list update.
+        best_entry = max(tied_entries, key=lambda entry: byte_pair_key(entry[1]))
+        pair = best_entry[1]
 
         # insert back everything not equal to tiebreaker
-        for tied_pair_tuple in ties:
-            if tied_pair_tuple[1] != curr_tiebreaker[1]: # compare against original token-id pair
-                heapq.heappush(max_heap, tied_pair_tuple)
-        
-        # update back pair to attempt to merge on
-        pair = curr_tiebreaker[1]
-
+        for tied_entry in tied_entries:
+            if tied_entry != best_entry:
+                heapq.heappush(max_heap, tied_entry)
 
         # merge update
-        should_merge = False
+        merged_at_least_once = False
         for sid, i in pair_occurrences[pair]:
             j = next[sid][i]
             if j is None:
                 continue
 
-            if alive_state[sid][i] and alive_state[sid][j] and token_dict[sid][i] == pair[0] and token_dict[sid][j] == pair[1]:
-                should_merge = True
+            if (
+                alive_state[sid][i]
+                and alive_state[sid][j]
+                and token_dict[sid][i] == pair[0]
+                and token_dict[sid][j] == pair[1]
+            ):
+                merged_at_least_once = True
                 w = seq_counts[sid]
                 left = prev[sid][i]
                 right = next[sid][j]
@@ -792,12 +987,12 @@ def run_train_bpe(
 
                     affected_pairs.add(old_left_pair)
                     affected_pairs.add(new_left_pair)
-                
+
                 pair_counts[pair] -= w
                 affected_pairs.add(pair)
                 token_dict[sid][i] = curr_token_id
                 alive_state[sid][j] = False
-                next[sid][i] = right # changed from j to right (collapsed one)
+                next[sid][i] = right  # changed from j to right (collapsed one)
 
                 if right is not None:
                     old_right_pair = (pair[1], token_dict[sid][right])
@@ -809,32 +1004,24 @@ def run_train_bpe(
                     affected_pairs.add(old_right_pair)
                     affected_pairs.add(new_right_pair)
 
-                    prev[sid][right] = i # right now points to curr i token
+                    prev[sid][right] = i  # right now points to curr i token
 
-                
                 # lazy heap update
                 for updated_pair in affected_pairs:
                     count = pair_counts[updated_pair]
                     if count > 0:
                         heapq.heappush(max_heap, (-count, updated_pair))
-        
-        if should_merge:
+
+        if merged_at_least_once:
             merge_rules.append(pair)
             vocab[curr_token_id] = vocab[pair[0]] + vocab[pair[1]]
             merge_count += 1
             # after all the merges of this pair, update for the next merge update
             curr_token_id += 1
 
-
-    print(curr_token_id)
     for i in range(len(special_tokens)):
         vocab[curr_token_id + i] = special_tokens[i].encode("utf-8")
 
-    print(vocab)
-    print(len(vocab))
-    print(vocab_size)
-
-    print(merge_rules)
     # 0 to 255 is "both" the int and byte representation
     # but 256 onward we solely need the int version which basically means all pairs are denominated by their index
     # and actually we need the byte version of merge rules so...
